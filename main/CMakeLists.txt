@@ -3,14 +3,16 @@ idf_component_register(
     "main.c"
     "usb_cdc_init.c"
     "wifi_manager.c"
-    "app_nvs.c"
     "web_portal.c"
     "mqtt_manager.c"
+    "mqtt_bridge.c"
     "espnow_manager.c"
     "device_registry.c"
-    "mqtt_bridge.c"
+    "app_nvs.c"
     "factory_reset.c"
     "internal_device.c"
+    "device_json_builder.c"
+   
 
   INCLUDE_DIRS 
     "include"

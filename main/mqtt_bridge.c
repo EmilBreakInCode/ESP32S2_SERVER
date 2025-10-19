@@ -4,16 +4,16 @@
 #include "cJSON.h"
 #include "espnow_manager.h"
 #include <string.h>
-#include "internal_device.h"  // <<< НОВОЕ
+#include "internal_device.h"
 
 static const char *TAG = "mqtt_bridge";
 
-/* ===== обработчик входящих таргетов из .../target ===== */
-static void on_mqtt_target(const char *data, int len)
+/* ===== обработчик входящих команд из .../commands ===== */
+static void on_mqtt_commands(const char *data, int len)
 {
-    ESP_LOGI(TAG, "MQTT /target in: %.*s", len, data);
+    ESP_LOGI(TAG, "MQTT /commands in: %.*s", len, data);
     cJSON *root = cJSON_ParseWithLength(data, len);
-    if (!root) { ESP_LOGW(TAG, "bad JSON in /target"); return; }
+    if (!root) { ESP_LOGW(TAG, "bad JSON in /commands"); return; }
 
     const cJSON *j_id = cJSON_GetObjectItem(root, "deviceId");
     const char *devId = (cJSON_IsString(j_id) && j_id->valuestring) ? j_id->valuestring : NULL;
@@ -26,9 +26,8 @@ static void on_mqtt_target(const char *data, int len)
     if (internal_dev_is_enabled() && devIdSafe[0] &&
         strcmp(devIdSafe, internal_dev_id()) == 0)
     {
-        ESP_LOGI(TAG, "target for INTERNAL deviceId=%s → handle locally", devIdSafe);
-        // Ничего не переписываем — отдадим как есть
-        internal_dev_on_mqtt_target(data, (size_t)len);
+        ESP_LOGI(TAG, "commands for INTERNAL deviceId=%s → handle locally", devIdSafe);
+        internal_dev_on_mqtt_commands(data, (size_t)len);
         cJSON_Delete(root);
         return;
     }
@@ -51,10 +50,10 @@ static void on_mqtt_target(const char *data, int len)
 
     esp_err_t se = ESP_OK;
     if (!devIdSafe[0]) {
-        ESP_LOGW(TAG, "target without deviceId → broadcast");
+        ESP_LOGW(TAG, "commands without deviceId → broadcast");
         se = espnow_mgr_send_set_json(NULL, clean ? clean : data, (size_t)(clean ? strlen(clean) : len));
     } else {
-        ESP_LOGI(TAG, "forward target to deviceId=%s (ESP-NOW)", devIdSafe);
+        ESP_LOGI(TAG, "forward commands to deviceId=%s (ESP-NOW)", devIdSafe);
         se = espnow_mgr_send_set_json(devIdSafe, clean ? clean : data, (size_t)(clean ? strlen(clean) : len));
     }
     ESP_LOGI(TAG, "espnow_mgr_send_set_json rc=%d", (int)se);
@@ -73,7 +72,7 @@ static void on_hello(const char *deviceId, const uint8_t mac[6])
 static void on_state_json(const char *deviceId, const char *json, int len)
 {
     ESP_LOGI(TAG, "STATE from %s len=%d", deviceId ? deviceId : "(null)", len);
-    ESP_LOGD(TAG, "STATE JSON: %.*s", len, json);
+    ESP_LOGI(TAG, "STATE JSON: %.*s", len, json);
 
     // НИЧЕГО НЕ ПАРСИМ — пробрасываем как есть в MQTT /state
     esp_err_t pe = mqtt_mgr_publish_state_payload(json, (size_t)len);
@@ -82,27 +81,13 @@ static void on_state_json(const char *deviceId, const char *json, int len)
     }
 }
 
-static void on_target_json(const char *deviceId, const char *json, size_t len)
-{
-    ESP_LOGI(TAG, "decoded TARGET: deviceId=%s (raw forward)", deviceId ? deviceId : "(null)");
-
-    // Пробрасываем как есть в отдельный топик /target
-    esp_err_t pe = mqtt_mgr_publish_target_payload(json, len);
-
-    if (pe != ESP_OK) {
-        ESP_LOGW(TAG, "MQTT publish(target) failed: %d", (int)pe);
-    } else {
-        ESP_LOGD(TAG, "MQTT target published for %s, %u bytes", deviceId ? deviceId : "(null)", (unsigned)len);
-    }
-}
-
 /* ===== публичные точки подключения ===== */
 void mqtt_bridge_attach(void)
 {
-    mqtt_mgr_set_handler(on_mqtt_target);
+    mqtt_mgr_set_commands_handler(on_mqtt_commands);
 
     /* Оставляем push-only (спутники сами пушат /state, а internal_dev публикует напрямую) */
     mqtt_mgr_set_state_provider(NULL);
 
-    espnow_mgr_set_callbacks(on_hello, on_state_json, on_target_json);
+    espnow_mgr_set_callbacks(on_hello, on_state_json, NULL);
 }

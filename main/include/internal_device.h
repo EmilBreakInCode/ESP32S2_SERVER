@@ -54,11 +54,14 @@ void internal_dev_start(void);                   // поднимает зада�
 bool internal_dev_is_enabled(void);              // true, если включено компоновкой
 const char* internal_dev_id(void);               // deviceId
 
-/* Принять входящий /target из MQTT (если наше deviceId) */
-void internal_dev_on_mqtt_target(const char *json, size_t len);
+/* Принять входящие команды из MQTT (если наше deviceId) */
+void internal_dev_on_mqtt_commands(const char *json, size_t len);
 
-/* Разовая публикация (state + target snapshot), если нужно из вне */
+/* Разовая публикация (state + constitution), если нужно из вне */
 void internal_dev_publish_now(void);
+
+/* Получить колбэк для регистрации в MQTT менеджере */
+void (*internal_dev_get_mqtt_connected_callback(void))(void);
 
 #ifdef __cplusplus
 }

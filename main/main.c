@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -19,7 +20,7 @@
 #include "esp_mac.h"
 #include "esp_log.h"
 #include "lwip/apps/sntp.h"
-#include "internal_device.h"   // <<< НОВОЕ
+#include "internal_device.h"
 
 // === ВНЕ app_main, ГЛОБАЛЬНО ===
 static void start_sntp_once(void) {
@@ -75,6 +76,11 @@ void app_main(void)
     app_nvs_load_mac_ap (saved_ap,  &has_ap);
 
     char user_login[65]={0}; app_nvs_load_user_login(user_login, sizeof(user_login));
+    if (user_login[0] == '\0') {
+        strlcpy(user_login, "default", sizeof(user_login));
+        ESP_LOGW("MAIN", "userLogin not set, using default: '%s'", user_login);
+    }
+    
     char server_id[65]={0};  app_nvs_load_server_id(server_id, sizeof(server_id));
     if (server_id[0] == '\0') {
         uint8_t mac[6]; esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -104,6 +110,12 @@ void app_main(void)
     if (internal_dev_is_enabled()) {
         internal_dev_start();
         ESP_LOGI("MAIN", "Internal device enabled: %s", internal_dev_id());
+        
+        // Регистрируем колбэк для публикации constitution при подключении MQTT
+        void (*mqtt_callback)(void) = internal_dev_get_mqtt_connected_callback();
+        if (mqtt_callback) {
+            mqtt_mgr_set_connected_callback(mqtt_callback);
+        }
     } else {
         ESP_LOGI("MAIN", "Internal device disabled (no internal_profile.h)");
     }

@@ -1,7 +1,9 @@
-// internal_device.c
+// internal_device.c - Climate Emulator
 #include "internal_device.h"
+#include "device_json_builder.h"
 #include "mqtt_manager.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cJSON.h"
@@ -9,8 +11,6 @@
 #include <string.h>
 #include <stdio.h>
 #include "driver/gpio.h"
-#include "esp_rom_sys.h"
-#include "esp_random.h"
 
 #if __has_include("internal_profile.h")
 #  include "internal_profile.h"
@@ -20,7 +20,7 @@
 #define INTDEV_ENABLE 0
 #endif
 #ifndef INTDEV_DEVICE_ID
-#define INTDEV_DEVICE_ID "int-temp-01"
+#define INTDEV_DEVICE_ID "int-device-01"
 #endif
 #ifndef INTDEV_FW_VERSION
 #define INTDEV_FW_VERSION "intdev-1.0.0"
@@ -28,380 +28,428 @@
 #ifndef INTDEV_STATE_PERIOD_MS
 #define INTDEV_STATE_PERIOD_MS 3000
 #endif
-#ifndef INTDEV_TARGET_PERIOD_MS
-#define INTDEV_TARGET_PERIOD_MS 10000
-#endif
-#ifndef INTDEV_USE_DS18B20
-#define INTDEV_USE_DS18B20 0
-#endif
-#ifndef INTDEV_ONEWIRE_GPIO
-#define INTDEV_ONEWIRE_GPIO 16
-#endif
-// ВКЛ./ВЫКЛ. печать в монитор порта
-#ifndef INTDEV_PRINT_TO_SERIAL
-#define INTDEV_PRINT_TO_SERIAL 1
-#endif
 
 static const char *TAG = "intdev";
+
+// Конфигурация светодиода
+#define LED_GPIO 15  // Попробуем GPIO 8 (альтернативный пин для ESP32-S2)
+#define LED_BLINK_DURATION_MS 200  // Увеличиваем длительность для лучшей видимости
 
 #if INTDEV_ENABLE
 
 /* =========================
- *  Общее состояние/таргеты
+ *  Глобальное состояние
  * ========================= */
-typedef struct {
-    bool  isOn;
-    float tempC;
-    char  fw[32];
-    uint32_t seq;
-    uint32_t heartbeatNonce;   // ← числовой heartbeatNonce как в Arduino
-} intdev_state_t;
-
-typedef struct {
-    bool targetIsOn;
-} intdev_targets_t;
-
 static struct {
-    intdev_state_t  S;
-    intdev_targets_t T;
-    TaskHandle_t     task;
+    device_state_t  state;
+    device_target_t target;
+    TaskHandle_t    task;
+    uint32_t        heartbeatCounter;  // 0-999
 } G;
 
-/* округление */
-static inline double f2(double v){
-    if (!isfinite(v)) return NAN;
-    double x = floor(v * 10.0 + 0.5) / 10.0;
-    if (x == 0.0) x = 0.0;
-    return x;
-}
-
 /* =========================
- *    1-Wire DS18B20
+ *  Управление светодиодом
  * ========================= */
-#if INTDEV_USE_DS18B20
-static inline void ow_delay_us(uint32_t us){ esp_rom_delay_us(us); }
 
-static void ow_set_output(void){
-    gpio_set_direction(INTDEV_ONEWIRE_GPIO, GPIO_MODE_OUTPUT);
-}
-
-static void ow_set_input(void){
-    gpio_set_direction(INTDEV_ONEWIRE_GPIO, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(INTDEV_ONEWIRE_GPIO, GPIO_PULLUP_ONLY);
-}
-
-static inline void ow_write_low(void){ gpio_set_level(INTDEV_ONEWIRE_GPIO, 0); }
-
-static bool ow_reset_presence(void){
-    ow_set_output();
-    ow_write_low();
-    ow_delay_us(480);
-    ow_set_input();
-    ow_delay_us(70);
-    int presence = gpio_get_level(INTDEV_ONEWIRE_GPIO) == 0; // 0 — присутствие
-    ow_delay_us(410);
-    return presence;
-}
-
-static void ow_write_bit(int b){
-    ow_set_output();
-    ow_write_low();
-    if (b){
-        ow_delay_us(6);
-        ow_set_input();
-        ow_delay_us(64);
-    } else {
-        ow_delay_us(60);
-        ow_set_input();
-        ow_delay_us(10);
-    }
-}
-
-static int ow_read_bit(void){
-    int r;
-    ow_set_output();
-    ow_write_low();
-    ow_delay_us(6);
-    ow_set_input();
-    ow_delay_us(9);
-    r = gpio_get_level(INTDEV_ONEWIRE_GPIO);
-    ow_delay_us(55);
-    return r & 1;
-}
-
-static void ow_write_byte(uint8_t v){
-    for (int i=0;i<8;i++){
-        ow_write_bit(v & 1);
-        v >>= 1;
-    }
-}
-
-static uint8_t ow_read_byte(void){
-    uint8_t v=0;
-    for (int i=0;i<8;i++){
-        v |= (ow_read_bit() << i);
-    }
-    return v;
-}
-
-static bool ds18b20_convert_t_blocking(void){
-    if (!ow_reset_presence()) return false;
-    ow_write_byte(0xCC); // SKIP ROM
-    ow_write_byte(0x44); // CONVERT T
-    vTaskDelay(pdMS_TO_TICKS(760)); // ждём окончание конверсии (12 бит)
-    return true;
-}
-
-static bool ds18b20_read_temp(float *outC){
-    if (!ow_reset_presence()) return false;
-    ow_write_byte(0xCC); // SKIP ROM
-    ow_write_byte(0xBE); // READ SCRATCHPAD
-    uint8_t lo = ow_read_byte();
-    uint8_t hi = ow_read_byte();
-    // дочитаем оставшиеся 7 байт (в т.ч. CRC), но не используем
-    for (int i=0;i<7;i++) (void)ow_read_byte();
-
-    int16_t raw = (int16_t)((hi << 8) | lo);
-    float c = (float)raw / 16.0f; // 12-bit
-    if (outC) *outC = c;
-    return true;
-}
-#endif // INTDEV_USE_DS18B20
-
-static inline void make_nonce(uint32_t *nonce){
-    *nonce = esp_random();  // Генерация случайного числа для nonce
-}
-
-/* =========================
- *   Сборка JSON payload’ов
- * ========================= */
-static size_t build_state_json(char *buf, size_t cap){
-    if (!buf || cap < 128) return 0;
-
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return 0;
-
-    cJSON_AddStringToObject(root, "t", "state");
-    cJSON_AddStringToObject(root, "deviceId", INTDEV_DEVICE_ID);
-    cJSON_AddNumberToObject(root, "seq", (double)G.S.seq++);
-
-    cJSON_AddBoolToObject(root, "isOn", G.S.isOn);
-    cJSON_AddBoolToObject(root, "targetIsOn", G.T.targetIsOn);
-
-    // temp: ровно 1 знак после запятой, без двоичного «хвоста»
-    if (isnan(G.S.tempC)) {
-        cJSON_AddNullToObject(root, "temp");
-    } else {
-        char tbuf[24];
-        snprintf(tbuf, sizeof(tbuf), "%.1f", (double)G.S.tempC);
-        cJSON_AddRawToObject(root, "temp", tbuf);  // кладём число как сырой литерал "20.1"
-    }
-
-    cJSON_AddStringToObject(root, "firmwareVersion", G.S.fw);
-
-    // ВАЖНО: как в Arduino — heartbeatNonce (число)
-    cJSON_AddNumberToObject(root, "heartbeatNonce", (double)G.S.heartbeatNonce);
-
-    char *out = cJSON_PrintUnformatted(root);
-    size_t n = 0;
-    if (out){
-        size_t need = strlen(out);
-        if (need + 1 <= cap){
-            memcpy(buf, out, need + 1);
-            n = need;
-        }
-        cJSON_free(out);
-    }
-    cJSON_Delete(root);
-    return n;
-}
-
-
-static size_t build_target_snapshot_json(char *buf, size_t cap){
-    if (!buf || cap < 64) return 0;
-    cJSON *d = cJSON_CreateObject();
-    if (!d) return 0;
-
-    cJSON_AddStringToObject(d, "t", "target");
-    cJSON_AddStringToObject(d, "deviceId", INTDEV_DEVICE_ID);
-    cJSON_AddBoolToObject(d, "targetIsOn", G.T.targetIsOn);
-
-    char *out = cJSON_PrintUnformatted(d);
-    size_t n = 0;
-    if (out){
-        size_t need = strlen(out);
-        if (need + 1 <= cap){
-            memcpy(buf, out, need + 1);
-            n = need;
-        }
-        cJSON_free(out);
-    }
-    cJSON_Delete(d);
-    return n;
-}
-
-/* =========================
- *   Публикации в MQTT
- * ========================= */
-static void publish_state(void){
-    if (!mqtt_mgr_is_connected()) return;
-    static char buf[512];
-    size_t n = build_state_json(buf, sizeof(buf));
-    if (n) mqtt_mgr_publish_state_payload(buf, n);
-}
-
-static void publish_target_snapshot(void){
-    if (!mqtt_mgr_is_connected()) return;
-    static char buf[256];
-    size_t n = build_target_snapshot_json(buf, sizeof(buf));
-    if (n) mqtt_mgr_publish_target_payload(buf, n);
-}
-
-/* =========================
- *   Основная задача
- * ========================= */
-static void intdev_task(void *arg){
-    (void)arg;
-    ESP_LOGI(TAG, "Internal device started: deviceId=%s", INTDEV_DEVICE_ID);
-
-#if INTDEV_USE_DS18B20
-    ESP_LOGI(TAG, "DS18B20 on GPIO%d", INTDEV_ONEWIRE_GPIO);
-    gpio_config_t io = {
-        .pin_bit_mask  = (1ULL << INTDEV_ONEWIRE_GPIO),
-        .mode          = GPIO_MODE_INPUT,
-        .pull_up_en    = GPIO_PULLUP_ENABLE,
-        .pull_down_en  = GPIO_PULLDOWN_DISABLE,
-        .intr_type     = GPIO_INTR_DISABLE
+static void led_init(void) {
+    gpio_config_t io_conf = {
+        .intr_type = GPIO_INTR_DISABLE,
+        .mode = GPIO_MODE_OUTPUT,
+        .pin_bit_mask = (1ULL << LED_GPIO),
+        .pull_down_en = 0,
+        .pull_up_en = 0,
     };
-    gpio_config(&io);
-#else
-    ESP_LOGI(TAG, "DS18B20 disabled (INTDEV_USE_DS18B20=0)");
-#endif
+    gpio_config(&io_conf);
+    gpio_set_level(LED_GPIO, 0); // Выключить светодиод (активен на HIGH)
+}
 
-    uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    uint32_t nextMeasure = now;  // первая попытка сразу
-    uint32_t nextState   = now;  // и публикация тоже сразу
+static void led_blink_once(void) {
+    gpio_set_level(LED_GPIO, 1); // Включить светодиод
+    vTaskDelay(pdMS_TO_TICKS(LED_BLINK_DURATION_MS));
+    gpio_set_level(LED_GPIO, 0); // Выключить светодиод
+    vTaskDelay(pdMS_TO_TICKS(LED_BLINK_DURATION_MS));
+}
 
-    for (;;){
-        now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-
-        // ----- Измерение -----
-        if ((int32_t)(now - nextMeasure) >= 0) {
-            if (G.S.isOn){
-            #if INTDEV_USE_DS18B20
-                if (ds18b20_convert_t_blocking()){
-                    float tC = NAN;
-                    if (ds18b20_read_temp(&tC)){
-                        G.S.tempC = tC;
-                    #if INTDEV_PRINT_TO_SERIAL
-                        ESP_LOGI(TAG, "[temp] %.2f C", G.S.tempC);
-                    #endif
-                    } else {
-                        G.S.tempC = NAN;
-                    #if INTDEV_PRINT_TO_SERIAL
-                        ESP_LOGW(TAG, "[temp] read failed");
-                    #endif
-                    }
-                } else {
-                    G.S.tempC = NAN;
-                #if INTDEV_PRINT_TO_SERIAL
-                    ESP_LOGW(TAG, "[temp] sensor not found");
-                #endif
-                }
-            #else
-                G.S.tempC = NAN;
-            #if INTDEV_PRINT_TO_SERIAL
-                ESP_LOGI(TAG, "[temp] N/A (no DS18B20)");
-            #endif
-            #endif
-            } else {
-                G.S.tempC = NAN;
-            #if INTDEV_PRINT_TO_SERIAL
-                ESP_LOGI(TAG, "[temp] OFF (targetIsOn=false)");
-            #endif
-            }
-
-            nextMeasure += INTDEV_STATE_PERIOD_MS;
-        }
-
-        // ----- Публикация state -----
-        if ((int32_t)(now - nextState) >= 0){
-            // новый heartbeatNonce на каждую публикацию
-            G.S.heartbeatNonce = esp_random() & 0x7FFFFFFF;
-
-            publish_state();  // Публикация состояния
-            nextState += INTDEV_STATE_PERIOD_MS;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
+static void led_blink_three_times(void) {
+    for (int i = 0; i < 3; i++) {
+        gpio_set_level(LED_GPIO, 1); // Включить светодиод
+        vTaskDelay(pdMS_TO_TICKS(LED_BLINK_DURATION_MS));
+        gpio_set_level(LED_GPIO, 0); // Выключить светодиод
+        vTaskDelay(pdMS_TO_TICKS(LED_BLINK_DURATION_MS));
     }
 }
 
 /* =========================
- *   Публичные функции
+ *  Вспомогательные функции
  * ========================= */
-void internal_dev_init(void){
-    memset(&G, 0, sizeof(G));
-    G.S.isOn = true;
-    G.T.targetIsOn = true;
-    strncpy(G.S.fw, INTDEV_FW_VERSION, sizeof(G.S.fw)-1);
-    G.S.seq = 1;
 
-    // стартовый heartbeatNonce
-    G.S.heartbeatNonce = esp_random() & 0x7FFFFFFF;
+static inline double clamp(double val, double min_val, double max_val) {
+    if (val < min_val) return min_val;
+    if (val > max_val) return max_val;
+    return val;
 }
 
-void internal_dev_start(void){
+static inline double approach(double current, double target, double rate, double dt_sec) {
+    double delta = target - current;
+    double step = rate * dt_sec;
+    
+    if (fabs(delta) < step) {
+        return target;
+    }
+    
+    return current + (delta > 0 ? step : -step);
+}
+
+/* =========================
+ *  Логика эмуляции климата
+ * ========================= */
+
+static void update_temperature(double dt_sec) {
+    if (!IS_VALID(G.target.targetTemp)) {
+        return;
+    }
+    
+    double current = G.state.temp;
+    double target = G.target.targetTemp;
+    
+    double new_temp = approach(current, target, CLIMAT_TEMP_CHANGE_RATE, dt_sec);
+    SET_VALID_DOUBLE(G.state.temp, new_temp);
+}
+
+static void update_humidity(double dt_sec) {
+    if (!IS_VALID(G.target.targetHum)) {
+        return;
+    }
+    
+    double current = G.state.hum;
+    double target = G.target.targetHum;
+    
+    double new_hum = approach(current, target, CLIMAT_HUM_CHANGE_RATE, dt_sec);
+    SET_VALID_DOUBLE(G.state.hum, new_hum);
+}
+
+static void update_co2_and_ventilation(double dt_sec) {
+    double current_co2 = G.state.co2Ppm;
+    double vent_power = G.state.ventilation;
+    
+    // === АВТОМАТИЧЕСКИЙ РЕЖИМ ===
+    if (G.state.isVentAuto && IS_VALID(G.target.targetCo2Ppm)) {
+        double target_co2 = G.target.targetCo2Ppm;
+        double co2_error = current_co2 - target_co2;
+        
+        // П-регулятор: 0.2% вентиляции на 1 ppm превышения
+        double k_p = 0.2;
+        double needed_vent = co2_error * k_p;
+        needed_vent = clamp(needed_vent, CLIMAT_VENT_MIN, CLIMAT_VENT_MAX);
+        
+        vent_power = approach(vent_power, needed_vent, 5.0, dt_sec);
+        SET_VALID_DOUBLE(G.state.ventilation, vent_power);
+    }
+    // === РУЧНОЙ РЕЖИМ ===
+    else if (!G.state.isVentAuto && IS_VALID(G.target.targetVentilation)) {
+        double target_vent = G.target.targetVentilation;
+        vent_power = approach(vent_power, target_vent, 5.0, dt_sec);
+        SET_VALID_DOUBLE(G.state.ventilation, vent_power);
+    }
+    
+    // === ОБНОВЛЕНИЕ CO2 ===
+    double co2_rise = CLIMAT_CO2_BASE_RISE * dt_sec;
+    double new_co2 = current_co2 + co2_rise;
+    
+    if (vent_power > 0) {
+        double vent_effect = (CLIMAT_CO2_AMBIENT - current_co2) * 
+                             (vent_power / 100.0) * 
+                             CLIMAT_CO2_VENT_EFFICIENCY * dt_sec;
+        new_co2 += vent_effect;
+    }
+    
+    new_co2 = clamp(new_co2, CLIMAT_CO2_AMBIENT, CLIMAT_CO2_MAX);
+    SET_VALID_DOUBLE(G.state.co2Ppm, new_co2);
+}
+
+/* =========================
+ *  Публикация в MQTT
+ * ========================= */
+
+static void publish_state(void) {
+    if (!mqtt_mgr_is_connected()) return;
+    
+    static char buf[2048];  // Увеличиваем размер буфера
+    size_t n = build_device_state_json(INTDEV_DEVICE_ID, &G.state, buf, sizeof(buf));
+    if (n > 0) {
+        mqtt_mgr_publish_state_payload(buf, n);
+        ESP_LOGI(TAG, "State: temp=%.1f hum=%.1f co2=%.0f vent=%.1f auto=%d",
+                 G.state.temp, G.state.hum, G.state.co2Ppm, 
+                 G.state.ventilation, G.state.isVentAuto);
+        
+        // Мигаем светодиодом один раз при отправке STATE
+        led_blink_once();
+    }
+}
+
+static void publish_capability(void) {
+    if (!mqtt_mgr_is_connected()) {
+        ESP_LOGW(TAG, "MQTT not connected, skipping capability publish");
+        return;
+    }
+    
+    static char buf[2048];
+    memset(buf, 0, sizeof(buf)); // Полная очистка буфера
+    
+    size_t n = build_device_capability_json(INTDEV_DEVICE_ID, &G.target, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) {
+        // Проверяем, что JSON корректно сформирован
+        ESP_LOGI(TAG, "Capability JSON length: %d bytes", (int)n);
+        ESP_LOGI(TAG, "Capability JSON preview: %.100s", buf);
+        ESP_LOGI(TAG, "JSON ends with: %.10s", &buf[n-10]); // Последние 10 символов
+        
+        if (buf[0] == '{' && buf[n-1] == '}' && strlen(buf) == n) {
+            esp_err_t result = mqtt_mgr_publish_capability_payload(buf, n);
+            if (result == ESP_OK) {
+                ESP_LOGI(TAG, "Capability published for device: %s", INTDEV_DEVICE_ID);
+                led_blink_once();
+            } else {
+                ESP_LOGE(TAG, "Failed to publish capability: %d", result);
+            }
+        } else {
+            ESP_LOGE(TAG, "Invalid JSON format! Starts with: %c, ends with: %c, len: %d vs %d", 
+                    buf[0], buf[n-1], (int)strlen(buf), (int)n);
+            ESP_LOG_BUFFER_HEXDUMP(TAG, buf, n + 50, ESP_LOG_ERROR); // Показываем hexdump
+        }
+    } else {
+        ESP_LOGE(TAG, "Failed to build capability JSON: n=%d, buf_size=%d", (int)n, (int)sizeof(buf));
+    }
+}
+
+/* Колбэк при подключении к MQTT */
+static void on_mqtt_connected(void) {
+    ESP_LOGI(TAG, "MQTT connected, publishing capability");
+    publish_capability();
+}
+
+/* =========================
+ *  Обработка входящих target
+ * ========================= */
+
+void internal_dev_on_mqtt_commands(const char *json, size_t len) {
+    if (!json || !len) return;
+    
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root) {
+        ESP_LOGW(TAG, "Failed to parse commands JSON");
+        return;
+    }
+    
+    // Проверка deviceId
+    const cJSON *jDev = cJSON_GetObjectItem(root, "deviceId");
+    if (cJSON_IsString(jDev) && jDev->valuestring) {
+        if (strcmp(jDev->valuestring, INTDEV_DEVICE_ID) != 0) {
+            cJSON_Delete(root);
+            return;
+        }
+    }
+    
+    ESP_LOGI(TAG, "Received commands for device: %s", INTDEV_DEVICE_ID);
+    
+    // === ТЕМПЕРАТУРА ===
+    const cJSON *jTargetTemp = cJSON_GetObjectItem(root, "targetTemp");
+    if (cJSON_IsNumber(jTargetTemp)) {
+        double val = clamp(jTargetTemp->valuedouble, CLIMAT_TEMP_MIN, CLIMAT_TEMP_MAX);
+        SET_VALID_DOUBLE(G.target.targetTemp, val);
+        ESP_LOGI(TAG, "targetTemp = %.1f", val);
+    }
+    
+    // === ВЛАЖНОСТЬ ===
+    const cJSON *jTargetHum = cJSON_GetObjectItem(root, "targetHum");
+    if (cJSON_IsNumber(jTargetHum)) {
+        double val = clamp(jTargetHum->valuedouble, CLIMAT_HUM_MIN, CLIMAT_HUM_MAX);
+        SET_VALID_DOUBLE(G.target.targetHum, val);
+        ESP_LOGI(TAG, "targetHum = %.1f", val);
+    }
+    
+    // === CO2 ===
+    const cJSON *jTargetCo2 = cJSON_GetObjectItem(root, "targetCo2Ppm");
+    if (cJSON_IsNumber(jTargetCo2)) {
+        double val = clamp(jTargetCo2->valuedouble, CLIMAT_CO2_MIN, CLIMAT_CO2_MAX);
+        SET_VALID_DOUBLE(G.target.targetCo2Ppm, val);
+        ESP_LOGI(TAG, "targetCo2Ppm = %.0f", val);
+    }
+    
+    // === ВЕНТИЛЯЦИЯ (ручной режим) ===
+    const cJSON *jTargetVent = cJSON_GetObjectItem(root, "targetVentilation");
+    if (cJSON_IsNumber(jTargetVent)) {
+        double val = clamp(jTargetVent->valuedouble, CLIMAT_VENT_MIN, CLIMAT_VENT_MAX);
+        SET_VALID_DOUBLE(G.target.targetVentilation, val);
+        ESP_LOGI(TAG, "targetVentilation = %.1f", val);
+    }
+    
+    // === ВКЛЮЧЕНИЕ/ВЫКЛЮЧЕНИЕ ===
+    const cJSON *jTargetIsOn = cJSON_GetObjectItem(root, "targetIsOn");
+    if (cJSON_IsBool(jTargetIsOn)) {
+        bool val = cJSON_IsTrue(jTargetIsOn);
+        SET_VALID_BOOL(G.target.targetIsOn, val);
+        G.state.isOn = val;
+        ESP_LOGI(TAG, "targetIsOn = %s", val ? "true" : "false");
+    }
+    
+    // === АВТОМАТИЧЕСКАЯ ВЕНТИЛЯЦИЯ ===
+    const cJSON *jTargetIsVentAuto = cJSON_GetObjectItem(root, "targetIsVentAuto");
+    if (cJSON_IsBool(jTargetIsVentAuto)) {
+        bool val = cJSON_IsTrue(jTargetIsVentAuto);
+        SET_VALID_BOOL(G.target.targetIsVentAuto, val);
+        SET_VALID_BOOL(G.state.isVentAuto, val);
+        ESP_LOGI(TAG, "targetIsVentAuto = %s", val ? "true" : "false");
+    }
+    
+    // Публикуем обновленные state
+    publish_state();
+    
+    // Мигаем светодиодом три раза при получении команд
+    led_blink_three_times();
+    
+    cJSON_Delete(root);
+}
+
+/* =========================
+ *  Основная задача
+ * ========================= */
+
+static void intdev_task(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "Climate emulator started: deviceId=%s", INTDEV_DEVICE_ID);
+    
+    uint32_t last_update_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint32_t last_publish_ms = last_update_ms;
+    
+    for (;;) {
+        uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        
+        // === ОБНОВЛЕНИЕ ЭМУЛЯЦИИ ===
+        if ((int32_t)(now_ms - last_update_ms) >= INTDEV_UPDATE_PERIOD_MS) {
+            double dt_sec = (double)INTDEV_UPDATE_PERIOD_MS / 1000.0;
+            
+            if (G.state.isOn) {
+                update_temperature(dt_sec);
+                update_humidity(dt_sec);
+                update_co2_and_ventilation(dt_sec);
+                    } else {
+                SET_VALID_DOUBLE(G.state.ventilation, 0.0);
+            }
+            
+            last_update_ms = now_ms;
+        }
+        
+        // === ПУБЛИКАЦИЯ STATE ===
+        if ((int32_t)(now_ms - last_publish_ms) >= INTDEV_STATE_PERIOD_MS) {
+            G.heartbeatCounter = (G.heartbeatCounter + 1) % 1000;
+            G.state.heartbeatNonce = G.heartbeatCounter;
+            G.state.seq++;
+            
+            publish_state();
+            last_publish_ms = now_ms;
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+/* =========================
+ *  Публичное API
+ * ========================= */
+
+void internal_dev_init(void) {
+    memset(&G, 0, sizeof(G));
+    
+    // Инициализируем светодиод
+    led_init();
+    
+    // Тестовое мигание для проверки работы светодиода
+    ESP_LOGI(TAG, "Testing LED on GPIO %d", LED_GPIO);
+    for (int i = 0; i < 5; i++) {
+        gpio_set_level(LED_GPIO, 1); // Включить
+        vTaskDelay(pdMS_TO_TICKS(100));
+        gpio_set_level(LED_GPIO, 0); // Выключить
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGI(TAG, "LED test completed");
+    
+    // === ИНИЦИАЛИЗАЦИЯ STATE ===
+    G.state.isOn = true;
+    SET_VALID_BOOL(G.state.isVentAuto, false);
+    
+    SET_VALID_DOUBLE(G.state.temp, CLIMAT_INIT_TEMP);
+    SET_VALID_DOUBLE(G.state.hum, CLIMAT_INIT_HUM);
+    SET_VALID_DOUBLE(G.state.co2Ppm, CLIMAT_INIT_CO2);
+    SET_VALID_DOUBLE(G.state.ventilation, 0.0);
+    
+    G.state.seq = 1;
+    G.heartbeatCounter = 0;
+    G.state.heartbeatNonce = 0;
+    
+    // Устанавливаем тип устройства
+    SET_VALID_STRING(G.state.type, "ventilation_system");
+    
+    // === ИНИЦИАЛИЗАЦИЯ TARGET ===
+    SET_VALID_DOUBLE(G.target.targetTemp, CLIMAT_TEMP_DEFAULT);
+    SET_VALID_DOUBLE(G.target.targetTempMin, CLIMAT_TEMP_MIN);
+    SET_VALID_DOUBLE(G.target.targetTempMax, CLIMAT_TEMP_MAX);
+    SET_VALID_DOUBLE(G.target.targetTempStep, CLIMAT_TEMP_STEP);
+    
+    SET_VALID_DOUBLE(G.target.targetHum, CLIMAT_HUM_DEFAULT);
+    SET_VALID_DOUBLE(G.target.targetHumMin, CLIMAT_HUM_MIN);
+    SET_VALID_DOUBLE(G.target.targetHumMax, CLIMAT_HUM_MAX);
+    SET_VALID_DOUBLE(G.target.targetHumStep, CLIMAT_HUM_STEP);
+    
+    SET_VALID_DOUBLE(G.target.targetCo2Ppm, CLIMAT_CO2_DEFAULT);
+    SET_VALID_DOUBLE(G.target.targetCo2PpmMin, CLIMAT_CO2_MIN);
+    SET_VALID_DOUBLE(G.target.targetCo2PpmMax, CLIMAT_CO2_MAX);
+    SET_VALID_DOUBLE(G.target.targetCo2PpmStep, CLIMAT_CO2_STEP);
+    
+    SET_VALID_DOUBLE(G.target.targetVentilation, CLIMAT_VENT_DEFAULT);
+    SET_VALID_DOUBLE(G.target.targetVentilationMin, CLIMAT_VENT_MIN);
+    SET_VALID_DOUBLE(G.target.targetVentilationMax, CLIMAT_VENT_MAX);
+    SET_VALID_DOUBLE(G.target.targetVentilationStep, CLIMAT_VENT_STEP);
+    
+    SET_VALID_BOOL(G.target.targetIsOn, true);
+    SET_VALID_BOOL(G.target.targetIsVentAuto, true);
+    
+    ESP_LOGI(TAG, "Climate emulator initialized");
+}
+
+void internal_dev_start(void) {
     if (G.task) return;
-    if (xTaskCreate(intdev_task, "intdev", 4096, NULL, 4, &G.task) != pdPASS){
+    
+    if (xTaskCreate(intdev_task, "intdev", 4096, NULL, 4, &G.task) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start intdev task");
         G.task = NULL;
     }
 }
 
-bool internal_dev_is_enabled(void){ return true; }
-const char* internal_dev_id(void){ return INTDEV_DEVICE_ID; }
-
-void internal_dev_on_mqtt_target(const char *json, size_t len){
-    if (!json || !len) return;
-
-    cJSON *root = cJSON_ParseWithLength(json, len);
-    if (!root) return;
-
-    const cJSON *jDev = cJSON_GetObjectItem(root, "deviceId");
-    if (cJSON_IsString(jDev) && jDev->valuestring){
-        if (strcmp(jDev->valuestring, INTDEV_DEVICE_ID) != 0){
-            cJSON_Delete(root);
-            return;
-        }
-    }
-
-    const cJSON *jTo = cJSON_GetObjectItem(root, "targetIsOn");
-    if (cJSON_IsBool(jTo)){
-        G.T.targetIsOn = cJSON_IsTrue(jTo);
-        G.S.isOn = G.T.targetIsOn;
-#if INTDEV_PRINT_TO_SERIAL
-        ESP_LOGI(TAG, "[target] targetIsOn=%s", G.S.isOn ? "true" : "false");
-#endif
-    }
-
-    publish_state();
-
-    cJSON_Delete(root);
+bool internal_dev_is_enabled(void) { 
+    return true; 
 }
 
-void internal_dev_publish_now(void){
-    publish_state();
-    publish_target_snapshot();
+const char* internal_dev_id(void) { 
+    return INTDEV_DEVICE_ID; 
 }
 
-#else // INTDEV_ENABLE == 0
+void internal_dev_publish_now(void) {
+    publish_state();
+    publish_capability();
+}
+
+void (*internal_dev_get_mqtt_connected_callback(void))(void) {
+    return on_mqtt_connected;
+}
+
+#else  // INTDEV_ENABLE == 0
 
 void internal_dev_init(void) {}
 void internal_dev_start(void) {}
-bool internal_dev_is_enabled(void){ return false; }
-const char* internal_dev_id(void){ return ""; }
-void internal_dev_on_mqtt_target(const char *json, size_t len){ (void)json; (void)len; }
-void internal_dev_publish_now(void){}
+bool internal_dev_is_enabled(void) { return false; }
+const char* internal_dev_id(void) { return ""; }
+void internal_dev_on_mqtt_commands(const char *json, size_t len) { (void)json; (void)len; }
+void internal_dev_publish_now(void) {}
+void (*internal_dev_get_mqtt_connected_callback(void))(void) { return NULL; }
 
-#endif // INTDEV_ENABLE
+#endif  // INTDEV_ENABLE
