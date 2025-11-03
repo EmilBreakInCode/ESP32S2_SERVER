@@ -35,7 +35,7 @@ static TaskHandle_t s_pub_task = NULL;
 /* ---------- внутренние ---------- */
 
 static void build_topics(void) {
-    snprintf(s_topic_commands, sizeof(s_topic_commands), "rostclimat/%s/%s/commands", s_user_login, s_server_id);
+    snprintf(s_topic_commands, sizeof(s_topic_commands), "rostclimat/%s/%s/command", s_user_login, s_server_id);
     snprintf(s_topic_state, sizeof(s_topic_state), "rostclimat/%s/%s/state", s_user_login, s_server_id);
     snprintf(s_topic_capability, sizeof(s_topic_capability), "rostclimat/%s/%s/capability", s_user_login, s_server_id);
     ESP_LOGI(TAG, "Topics: commands='%s', state='%s', capability='%s'", s_topic_commands, s_topic_state, s_topic_capability);
@@ -256,4 +256,15 @@ esp_err_t mqtt_mgr_publish_capability_payload(const char *data, size_t len)
 bool mqtt_mgr_is_connected(void)
 {
     return s_connected;
+}
+
+esp_err_t mqtt_mgr_publish(const char *topic, const char *data, size_t len, int qos, bool retain)
+{
+    if (!s_connected || !s_client || !topic || !data || len == 0) return ESP_ERR_INVALID_STATE;
+    int mid = esp_mqtt_client_publish(s_client, topic, data, (int)len, qos, retain);
+    if (mid >= 0) {
+        ESP_LOGI(TAG, "Published to %s (%u bytes), mid=%d", topic, (unsigned)len, mid);
+        return ESP_OK;
+    }
+    return ESP_FAIL;
 }

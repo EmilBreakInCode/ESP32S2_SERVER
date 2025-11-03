@@ -2,8 +2,10 @@
 #include "internal_device.h"
 #include "device_json_builder.h"
 #include "mqtt_manager.h"
+#include "app_nvs.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cJSON.h"
@@ -30,6 +32,14 @@
 #endif
 
 static const char *TAG = "intdev";
+
+/* =========================
+ *  Объявления функций
+ * ========================= */
+
+static void send_command_ack(const char *command_id, const char *status, const char *error_msg);
+static const char* internal_dev_user_login(void);
+static const char* internal_dev_server_id(void);
 
 // Конфигурация светодиода
 #define LED_GPIO 15  // Попробуем GPIO 8 (альтернативный пин для ESP32-S2)
@@ -251,54 +261,65 @@ void internal_dev_on_mqtt_commands(const char *json, size_t len) {
     
     ESP_LOGI(TAG, "Received commands for device: %s", INTDEV_DEVICE_ID);
     
+    // Извлекаем commandId для подтверждения
+    const cJSON *jCommandId = cJSON_GetObjectItem(root, "commandId");
+    const char *command_id = NULL;
+    if (cJSON_IsString(jCommandId) && jCommandId->valuestring) {
+        command_id = jCommandId->valuestring;
+        ESP_LOGI(TAG, "Command ID: %s", command_id);
+    }
+    
+    bool command_applied = true;
+    const char *error_msg = NULL;
+    
     // === ТЕМПЕРАТУРА ===
-    const cJSON *jTargetTemp = cJSON_GetObjectItem(root, "targetTemp");
+    const cJSON *jTargetTemp = cJSON_GetObjectItem(root, "tempTarget");
     if (cJSON_IsNumber(jTargetTemp)) {
         double val = clamp(jTargetTemp->valuedouble, CLIMAT_TEMP_MIN, CLIMAT_TEMP_MAX);
         SET_VALID_DOUBLE(G.target.targetTemp, val);
-        ESP_LOGI(TAG, "targetTemp = %.1f", val);
+        ESP_LOGI(TAG, "tempTarget = %.1f", val);
     }
     
     // === ВЛАЖНОСТЬ ===
-    const cJSON *jTargetHum = cJSON_GetObjectItem(root, "targetHum");
+    const cJSON *jTargetHum = cJSON_GetObjectItem(root, "humTarget");
     if (cJSON_IsNumber(jTargetHum)) {
         double val = clamp(jTargetHum->valuedouble, CLIMAT_HUM_MIN, CLIMAT_HUM_MAX);
         SET_VALID_DOUBLE(G.target.targetHum, val);
-        ESP_LOGI(TAG, "targetHum = %.1f", val);
+        ESP_LOGI(TAG, "humTarget = %.1f", val);
     }
     
     // === CO2 ===
-    const cJSON *jTargetCo2 = cJSON_GetObjectItem(root, "targetCo2Ppm");
+    const cJSON *jTargetCo2 = cJSON_GetObjectItem(root, "co2PpmTarget");
     if (cJSON_IsNumber(jTargetCo2)) {
         double val = clamp(jTargetCo2->valuedouble, CLIMAT_CO2_MIN, CLIMAT_CO2_MAX);
         SET_VALID_DOUBLE(G.target.targetCo2Ppm, val);
-        ESP_LOGI(TAG, "targetCo2Ppm = %.0f", val);
+        ESP_LOGI(TAG, "co2PpmTarget = %.0f", val);
     }
     
     // === ВЕНТИЛЯЦИЯ (ручной режим) ===
-    const cJSON *jTargetVent = cJSON_GetObjectItem(root, "targetVentilation");
+    const cJSON *jTargetVent = cJSON_GetObjectItem(root, "ventilationTarget");
     if (cJSON_IsNumber(jTargetVent)) {
         double val = clamp(jTargetVent->valuedouble, CLIMAT_VENT_MIN, CLIMAT_VENT_MAX);
         SET_VALID_DOUBLE(G.target.targetVentilation, val);
-        ESP_LOGI(TAG, "targetVentilation = %.1f", val);
+        ESP_LOGI(TAG, "ventilationTarget = %.1f", val);
     }
     
     // === ВКЛЮЧЕНИЕ/ВЫКЛЮЧЕНИЕ ===
-    const cJSON *jTargetIsOn = cJSON_GetObjectItem(root, "targetIsOn");
+    const cJSON *jTargetIsOn = cJSON_GetObjectItem(root, "isOnTarget");
     if (cJSON_IsBool(jTargetIsOn)) {
         bool val = cJSON_IsTrue(jTargetIsOn);
         SET_VALID_BOOL(G.target.targetIsOn, val);
         G.state.isOn = val;
-        ESP_LOGI(TAG, "targetIsOn = %s", val ? "true" : "false");
+        ESP_LOGI(TAG, "isOnTarget = %s", val ? "true" : "false");
     }
     
     // === АВТОМАТИЧЕСКАЯ ВЕНТИЛЯЦИЯ ===
-    const cJSON *jTargetIsVentAuto = cJSON_GetObjectItem(root, "targetIsVentAuto");
+    const cJSON *jTargetIsVentAuto = cJSON_GetObjectItem(root, "isVentAutoTarget");
     if (cJSON_IsBool(jTargetIsVentAuto)) {
         bool val = cJSON_IsTrue(jTargetIsVentAuto);
         SET_VALID_BOOL(G.target.targetIsVentAuto, val);
         SET_VALID_BOOL(G.state.isVentAuto, val);
-        ESP_LOGI(TAG, "targetIsVentAuto = %s", val ? "true" : "false");
+        ESP_LOGI(TAG, "isVentAutoTarget = %s", val ? "true" : "false");
     }
     
     // Публикуем обновленные state
@@ -307,7 +328,78 @@ void internal_dev_on_mqtt_commands(const char *json, size_t len) {
     // Мигаем светодиодом три раза при получении команд
     led_blink_three_times();
     
+    // Отправляем подтверждение команды
+    if (command_applied) {
+        send_command_ack(command_id, "applied", NULL);
+    } else {
+        send_command_ack(command_id, "error", error_msg);
+    }
+    
     cJSON_Delete(root);
+}
+
+/* =========================
+ *  Отправка подтверждения команды
+ * ========================= */
+
+static void send_command_ack(const char *command_id, const char *status, const char *error_msg) {
+    cJSON *ack = cJSON_CreateObject();
+    if (!ack) return;
+    
+    cJSON_AddStringToObject(ack, "deviceId", INTDEV_DEVICE_ID);
+    if (command_id) {
+        cJSON_AddStringToObject(ack, "commandId", command_id);
+    }
+    cJSON_AddStringToObject(ack, "status", status);
+    if (error_msg) {
+        cJSON_AddStringToObject(ack, "errorMessage", error_msg);
+    }
+    cJSON_AddNumberToObject(ack, "timestamp", (double)(esp_timer_get_time() / 1000)); // Timestamp в миллисекундах
+    
+    char *json_str = cJSON_PrintUnformatted(ack);
+    if (json_str) {
+        // Публикуем в топик подтверждений
+        char topic[128];
+        snprintf(topic, sizeof(topic), "rostclimat/%s/%s/command/ack", 
+                 internal_dev_user_login(), internal_dev_server_id());
+        
+        esp_err_t ret = mqtt_mgr_publish(topic, json_str, strlen(json_str), 1, false);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Command ACK sent: %s -> %s", command_id ? command_id : "unknown", status);
+        } else {
+            ESP_LOGW(TAG, "Failed to send command ACK: %d", ret);
+        }
+        
+        free(json_str);
+    }
+    
+    cJSON_Delete(ack);
+}
+
+/* =========================
+ *  Вспомогательные функции
+ * ========================= */
+
+static const char* internal_dev_user_login(void) {
+    static char user_login[64] = {0};
+    if (user_login[0] == '\0') {
+        app_nvs_load_user_login(user_login, sizeof(user_login));
+        if (user_login[0] == '\0') {
+            strlcpy(user_login, "default", sizeof(user_login));
+        }
+    }
+    return user_login;
+}
+
+static const char* internal_dev_server_id(void) {
+    static char server_id[64] = {0};
+    if (server_id[0] == '\0') {
+        app_nvs_load_server_id(server_id, sizeof(server_id));
+        if (server_id[0] == '\0') {
+            strlcpy(server_id, "unknown", sizeof(server_id));
+        }
+    }
+    return server_id;
 }
 
 /* =========================
@@ -387,7 +479,7 @@ void internal_dev_init(void) {
     G.state.heartbeatNonce = 0;
     
     // Устанавливаем тип устройства
-    SET_VALID_STRING(G.state.type, "ventilation_system");
+    SET_VALID_STRING(G.state.type, "none");
     
     // === ИНИЦИАЛИЗАЦИЯ TARGET ===
     SET_VALID_DOUBLE(G.target.targetTemp, CLIMAT_TEMP_DEFAULT);

@@ -39,6 +39,9 @@ bool mqtt_mgr_is_connected(void);
 esp_err_t mqtt_mgr_publish_state_payload(const char *data, size_t len);
 esp_err_t mqtt_mgr_publish_capability_payload(const char *data, size_t len);
 
+/** Общая функция публикации в произвольный топик */
+esp_err_t mqtt_mgr_publish(const char *topic, const char *data, size_t len, int qos, bool retain);
+
 #ifdef __cplusplus
 }
 #endif
